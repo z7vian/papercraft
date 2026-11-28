@@ -6,6 +6,7 @@ pub(crate) mod docx;
 pub(crate) mod pptx;
 mod xlsx;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
@@ -40,6 +41,10 @@ trait Pages {
     fn skipped_on_page(&self, _index: u32) -> Result<u32, CoreError> {
         Ok(0)
     }
+    /// Every page's width in pixels at scale 1.0 when all pages share one, known without drawing.
+    fn page_width(&self) -> Option<f32> {
+        None
+    }
 }
 
 /// A Word, Excel or PowerPoint file, opened once and drawn one page at a time.
@@ -50,6 +55,7 @@ pub struct OfficeDoc {
     jobs: Sender<Job>,
     page_count: Option<u32>,
     page_names: Vec<String>,
+    page_width: Option<f32>,
 }
 
 type Job = Box<dyn FnOnce(&dyn Pages) + Send>;
@@ -96,15 +102,16 @@ impl OfficeDoc {
                     Ok(doc) => doc,
                     Err(e) => return drop(opened_tx.send(Err(e))),
                 };
-                let _ = opened_tx.send(Ok((doc.page_count(), doc.page_names())));
+                let _ = opened_tx.send(Ok((doc.page_count(), doc.page_names(), doc.page_width())));
                 // Runs until the OfficeDoc is dropped, which closes the channel.
                 for job in inbox {
-                    job(doc.as_ref());
+                    // A panic in one call must not stop the file; that call's caller gets `engine_stopped`.
+                    let _ = catch_unwind(AssertUnwindSafe(|| job(doc.as_ref())));
                 }
             })
             .map_err(|e| CoreError::BadFile(format!("Can't start reading this file: {e}")))?;
-        let (page_count, page_names) = opened.recv().map_err(|_| engine_stopped())??;
-        Ok(Arc::new(Self { jobs, page_count, page_names }))
+        let (page_count, page_names, page_width) = opened.recv().map_err(|_| engine_stopped())??;
+        Ok(Arc::new(Self { jobs, page_count, page_names, page_width }))
     }
 
     /// Pages, slides or sheets in the file. Documents count theirs from the layout made at open.
@@ -115,6 +122,12 @@ impl OfficeDoc {
     /// Sheet names for a workbook, empty otherwise.
     pub fn page_names(&self) -> Vec<String> {
         self.page_names.clone()
+    }
+
+    /// Every page's width in pixels at scale 1.0 when the file sets one width for all (slides); `None` otherwise.
+    /// The viewer sizes its first page from it instead of guessing.
+    pub fn page_width(&self) -> Option<f32> {
+        self.page_width
     }
 
     /// PNG of page `index` at `scale` (1.0 is 96 dpi), or `None` past the last page.

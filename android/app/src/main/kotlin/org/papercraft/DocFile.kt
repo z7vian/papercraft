@@ -49,13 +49,13 @@ fun Context.keepAccess(uri: Uri) {
 }
 
 /** What a provider query says about a file. */
-private class Meta(val name: String?, val size: Long, val modified: Long, val flags: Int?)
+private class Meta(val name: String?, val size: Long, val modified: Long)
 
 /** One metadata query, never downloads. Null when the file is gone. Blocking. */
 private fun Context.meta(uri: Uri): Meta? {
     // Only document providers know these columns; others may reject the whole query if asked for them.
     val doc = DocumentsContract.isDocumentUri(this, uri)
-    val cols = if (doc) arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS)
+    val cols = if (doc) arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE, Document.COLUMN_LAST_MODIFIED)
     else arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
     return contentResolver.query(uri, cols, null, null, null)?.use { c ->
         if (!c.moveToFirst()) return null
@@ -64,7 +64,6 @@ private fun Context.meta(uri: Uri): Meta? {
             col(OpenableColumns.DISPLAY_NAME)?.let(c::getString),
             col(OpenableColumns.SIZE)?.let(c::getLong) ?: -1,
             col(Document.COLUMN_LAST_MODIFIED)?.let(c::getLong) ?: -1,
-            col(Document.COLUMN_FLAGS)?.let(c::getInt),
         )
     }
 }
@@ -82,9 +81,10 @@ fun Context.describe(uri: Uri): DocFile {
     val ext = n.substringAfterLast('.', "").lowercase().ifEmpty {
         MimeTypeMap.getSingleton().getExtensionFromMimeType(contentResolver.getType(uri)) ?: ""
     }
-    val granted = checkCallingOrSelfUriPermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
-    // Document providers say whether the file takes writes; for other providers the grant is all we know.
-    val writable = granted && (m?.flags?.let { it and Document.FLAG_SUPPORTS_WRITE != 0 } ?: true)
+    // The write grant decides. Document flags are only hints: on this emulator the Downloads picker granted
+    // write while the app still saw the file as read-only, and a provider that truly refuses makes the save
+    // fail with SaveException.ReadOnly.
+    val writable = checkCallingOrSelfUriPermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
     return DocFile(uri, n, ext, m?.size ?: -1, System.currentTimeMillis(), m?.modified ?: -1, writable)
 }
 
@@ -95,10 +95,38 @@ fun Context.isReachable(uri: Uri): Boolean = runCatching {
 
 class TooBigException : Exception()
 
+/** Default cap for [readBytes]: a quarter of the heap, so the bytes and what is decoded from them still fit. */
+val defaultMaxBytes: Long get() = Runtime.getRuntime().maxMemory() / 4
+
 /** The whole file. Throws [TooBigException] past [maxBytes], before reading when the provider reports the size. Blocking. */
-fun Context.readBytes(file: DocFile, maxBytes: Long = Long.MAX_VALUE): ByteArray {
-    if (file.size > maxBytes) throw TooBigException()
-    val bytes = contentResolver.openInputStream(file.uri)?.use { it.readBytes() } ?: throw FileNotFoundException()
-    if (bytes.size > maxBytes) throw TooBigException()
-    return bytes
+fun Context.readBytes(file: DocFile, maxBytes: Long = defaultMaxBytes): ByteArray = readBytes(file.uri, file.size, maxBytes)
+
+/**
+ * The whole content at [uri]. Throws [TooBigException] past [maxBytes]: before reading when [knownSize] (-1: unknown)
+ * says so, else as soon as the stream passes it, so a provider that lies or doesn't say never fills the heap. Blocking.
+ */
+fun Context.readBytes(uri: Uri, knownSize: Long = -1, maxBytes: Long = defaultMaxBytes): ByteArray {
+    val cap = minOf(maxBytes, Int.MAX_VALUE - 8L) // largest array the VM allocates
+    if (knownSize > cap) throw TooBigException()
+    val stream = contentResolver.openInputStream(uri) ?: throw FileNotFoundException()
+    return stream.use {
+        // Sized right when the provider reports the size, so a correct report reads with no copy.
+        var bytes = ByteArray(if (knownSize >= 0) knownSize.toInt() else minOf(cap, CHUNK).toInt())
+        var len = 0
+        while (true) {
+            if (len == bytes.size) {
+                val next = it.read()
+                if (next < 0) return@use bytes
+                if (len >= cap) throw TooBigException()
+                bytes = bytes.copyOf(minOf(maxOf(len * 2L, CHUNK), cap).toInt())
+                bytes[len++] = next.toByte()
+            }
+            val n = it.read(bytes, len, bytes.size - len)
+            if (n < 0) break
+            len += n
+        }
+        if (len == bytes.size) bytes else bytes.copyOf(len)
+    }
 }
+
+private const val CHUNK = 64L * 1024

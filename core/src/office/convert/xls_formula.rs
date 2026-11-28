@@ -639,7 +639,8 @@ fn array(extra: &[u8]) -> Option<(String, usize)> {
         }
     }
     text.push('}');
-    Some((text, at))
+    // A value whose type the arm above skips still takes its 9 bytes; a cut-off array must not reach past the data.
+    (at <= extra.len()).then_some((text, at))
 }
 
 /// An error code ([MS-XLS] §2.5.97 BErr) as formula text.
@@ -732,3 +733,12 @@ const FUNCTIONS: [(&str, u8); 384] = [
     ("THAISTRINGLENGTH", 1), ("ISTHAIDIGIT", 1), ("ROUNDBAHTDOWN", 1), ("ROUNDBAHTUP", 1), ("THAIYEAR", 1),
     ("RTD", 0), ("CUBEVALUE", 0), ("CUBEMEMBER", 0), ("CUBEMEMBERPROPERTY", 3), ("CUBERANKEDMEMBER", 0),
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cut_off_array_constant_is_not_read() {
+        // One column, one row, one value of a type the reader skips, with its 8 data bytes missing.
+        assert!(super::array(&[0, 0, 0, 0x00]).is_none());
+    }
+}

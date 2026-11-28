@@ -18,7 +18,7 @@ use office_oxide::{DocumentFormat, DocumentIR};
 use super::{OfficeFamily, bad};
 use crate::CoreError;
 
-pub(crate) fn to_ooxml(bytes: Vec<u8>, family: OfficeFamily) -> Result<Vec<u8>, CoreError> {
+pub fn to_ooxml(bytes: Vec<u8>, family: OfficeFamily) -> Result<Vec<u8>, CoreError> {
     match family {
         OfficeFamily::Document => doc::to_docx(bytes),
         OfficeFamily::Presentation => {

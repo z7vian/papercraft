@@ -6,10 +6,13 @@ import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import android.system.Os
+import android.system.OsConstants
 import androidx.activity.result.contract.ActivityResultContract
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.security.MessageDigest
 
 /** Why a save didn't happen. The working copy ([Drafts]) is kept, so the edit isn't lost. */
 sealed class SaveException(message: String, cause: Throwable? = null) : Exception(message, cause) {
@@ -92,18 +95,20 @@ class SaveService(private val context: Context) {
 
     /**
      * Saves [bytes] over [file]. Returns [file] with its new version stamp: use it for the next save.
+     * [draft] is false when the draft store already holds these bytes (the editor's idle draft of this revision).
      * Limit: cloud providers that update last-modified after the upload finishes make the next save see an outside change; lift it by keeping the provider's post-upload stamp (re-query after DocumentsContract notifies the URI).
      */
     @Throws(SaveException::class)
-    fun save(file: DocFile, bytes: ByteArray, overwrite: Boolean = false): DocFile {
+    fun save(file: DocFile, bytes: ByteArray, overwrite: Boolean = false, draft: Boolean = true): DocFile {
         val target = saveTargetOf(file.ext) ?: throw SaveException.Unsupported(file.ext)
         if (!target.inPlace) throw SaveException.NeedsSaveAs(target)
         if (!file.writable) throw SaveException.ReadOnly()
         // A full app storage must not stop the user from saving to the real file.
-        runCatching { drafts.put(file, bytes) }
+        if (draft) runCatching { drafts.put(file, bytes) }
         val now = current(file.uri)
-        if (!overwrite && changedOnDisk(file.stamp, now)) throw SaveException.ChangedOnDisk(file.stamp, now)
+        if (!overwrite && changedOnDisk(file.stamp, now) && !stillOurs(file.uri)) throw SaveException.ChangedOnDisk(file.stamp, now)
         val after = write(file.uri, bytes)
+        written[file.uri] = sha256(bytes)
         drafts.discard(file.uri)
         return file.copy(size = after.size, modified = after.modified)
     }
@@ -117,8 +122,21 @@ class SaveService(private val context: Context) {
         if (from != null) runCatching { drafts.put(from, bytes) }
         context.keepAccess(target)
         write(target, bytes)
+        written[target] = sha256(bytes)
         if (from != null) drafts.discard(from.uri)
         return context.describe(target)
+    }
+
+    /**
+     * True when the file still holds exactly what this app last saved to it. On the emulator's Downloads
+     * provider the last-modified time read right after our own save later changed with nobody else
+     * touching the file, which looked like an outside change on the next save.
+     */
+    private fun stillOurs(uri: Uri): Boolean {
+        val mine = written[uri] ?: return false
+        // A file past the read cap can't be compared; the user then confirms the overwrite.
+        val read = runCatching { context.readBytes(uri) }
+        return read.getOrNull()?.let { sha256(it) }?.contentEquals(mine) == true
     }
 
     private fun current(uri: Uri): FileStamp = try {
@@ -131,12 +149,16 @@ class SaveService(private val context: Context) {
 
     /** Writes and verifies; returns the stamp after writing. */
     private fun write(uri: Uri, bytes: ByteArray): FileStamp {
-        try {
+        // The written file's own size. The provider's size and last-modified columns can lag behind a write
+        // (MediaStore updates them after its rescan), which reported every save as incomplete.
+        val fdSize = try {
             open(uri).use { out ->
                 out.write(bytes)
-                // Some providers ignore "t" and leave the old tail; pipes (cloud providers) can't be truncated or synced, the size check below covers them.
+                // Some providers ignore "t" and leave the old tail; pipes (cloud providers) can't be truncated, sized or synced.
                 runCatching { out.channel.truncate(bytes.size.toLong()) }
                 runCatching { out.fd.sync() }
+                // A pipe's fstat says 0 bytes, so only a regular file's size counts.
+                runCatching { Os.fstat(out.fd).takeIf { OsConstants.S_ISREG(it.st_mode) }?.st_size }.getOrNull() ?: -1L
             }
         } catch (e: FileNotFoundException) {
             throw SaveException.Missing(e)
@@ -146,10 +168,10 @@ class SaveService(private val context: Context) {
             throw SaveException.WriteFailed(e)
         }
         val after = current(uri)
-        // Limit: when the provider reports no size and hands out a pipe, the write can't be verified; lift it by reading the file back (a download on cloud providers).
-        val size = after.size.takeIf { it >= 0 }
-            ?: runCatching { context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } }.getOrNull() ?: -1
+        // Limit: a pipe from a provider that reports no size can't be verified; lift it by reading the file back (a download on cloud providers).
+        val size = fdSize.takeIf { it >= 0 } ?: after.size
         if (size >= 0 && size != bytes.size.toLong()) throw SaveException.Incomplete(bytes.size.toLong(), size)
+        // A lagging last-modified makes the next save compare contents (stillOurs) instead of failing.
         return after.copy(size = if (size >= 0) size else after.size)
     }
 
@@ -162,5 +184,12 @@ class SaveService(private val context: Context) {
             resolver.openFileDescriptor(uri, "w")
         } ?: throw FileNotFoundException(uri.toString())
         return ParcelFileDescriptor.AutoCloseOutputStream(pfd)
+    }
+
+    private companion object {
+        /** SHA-256 of what this process last saved to each file, for [stillOurs]. */
+        val written = java.util.concurrent.ConcurrentHashMap<Uri, ByteArray>()
+
+        fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
     }
 }
