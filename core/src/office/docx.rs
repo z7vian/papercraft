@@ -46,6 +46,7 @@ pub(crate) struct Words {
 
 impl Words {
     pub(super) fn open(bytes: &[u8]) -> Result<Self, CoreError> {
+        let has_metafiles = has_metafiles(bytes)?;
         let bytes = drawable_package(bytes)?;
         let (envelope, parts) = docx_parse::parse_docx_s9_wire_parts_with_limits(
             &bytes,
@@ -56,6 +57,9 @@ impl Words {
         let package = layout_package(&envelope.document.package).map_err(|e| bad("document", e))?;
         let mut fonts = Fonts::new()?;
         fonts.register_embedded(&parts);
+        if has_metafiles {
+            fonts.resolve(&metafile_requirements())?;
+        }
         let engine = EngineSession::new(1);
         docx_edit::seed_from_parsed_docx(engine.doc(), envelope, parts, &bytes).map_err(|e| bad("document", e))?;
 
@@ -724,6 +728,39 @@ fn drawable_picture(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(png)
 }
 
+/// Whether the package holds EMF or WMF pictures (gzipped ones too), by part name; nothing is inflated.
+fn has_metafiles(bytes: &[u8]) -> Result<bool, CoreError> {
+    let found = std::cell::Cell::new(false);
+    ooxml_opc::unzip_parts_where(bytes, 0, |path| {
+        let path = path.to_ascii_lowercase();
+        found.set(found.get() || [".emf", ".wmf", ".emz", ".wmz"].iter().any(|extension| path.ends_with(extension)));
+        false
+    })
+    .map_err(|e| bad("document", e))?;
+    Ok(found.get())
+}
+
+/// The faces metafile text names most, which the metafile player maps to the bundled metric-compatible faces.
+/// A metafile's text draws only with faces already in the font store, and the store loads faces only as the
+/// document's own text asks for them, so a caption in Times New Roman in a Calibri document drew nothing.
+// Limit: a metafile naming another face draws its text in one of these; reading the faces its
+// EMR_EXTCREATEFONTINDIRECTW records name and loading those lifts it.
+const METAFILE_FAMILIES: [&str; 5] = ["Times New Roman", "Arial", "Courier New", "Calibri", "Cambria"];
+
+fn metafile_requirements() -> Vec<FontRequirement> {
+    METAFILE_FAMILIES
+        .iter()
+        .map(|family| FontRequirement {
+            key: chain_key(family, false, false),
+            family: (*family).to_owned(),
+            bold: false,
+            italic: false,
+            scripts: Vec::new(),
+            characters: Default::default(),
+        })
+        .collect()
+}
+
 /// The compression of a TIFF's first image (1, none, when it names none); `None` when `bytes` is no TIFF.
 fn tiff_compression(bytes: &[u8]) -> Option<u16> {
     let little = match bytes.get(..4)? {
@@ -1272,13 +1309,15 @@ mod tests {
         });
     }
 
-    // picture-kinds.docx: made for this test; one picture a page, each page opening with `kind:<name>`. The raster
-    // pictures are a red half and a blue half; the metafiles are WordWithAttachments.docx's EMF and WMF icons.
+    // picture-kinds.docx: made for this test; one picture a page, each page opening with `kind:<name>`. Every
+    // picture is a red half and a blue half, EMF ones too (rectangles in `emf.emf`, a bitmap in `emz.emz`), but for
+    // the WMF pictures, WordWithAttachments.docx's icon, and the 1-bit TIFF.
     #[test]
     fn every_picture_kind_draws_but_a_link_to_a_missing_file() {
         on_engine_stack(|| {
             let doc = open("docx/picture-kinds.docx");
             let mut kinds = Vec::new();
+            let mut failures = Vec::new();
             for page in 0..doc.page_count().unwrap() {
                 let text = doc.page_text(page).unwrap().unwrap();
                 let kind = text.lines().find_map(|line| line.strip_prefix("kind:")).unwrap().to_owned();
@@ -1286,18 +1325,36 @@ mod tests {
                 let reasons: Vec<_> = drawn.skipped_pictures.iter().map(|skipped| skipped.reason.as_str()).collect();
                 // Limit: a link to a file outside the document has no bytes to draw (see `Words::draw`).
                 let expected: &[&str] = if kind == "linked_only" { &["missing"] } else { &[] };
-                assert_eq!(reasons, expected, "{kind} on page {page}");
-                // Two-colored rasters must show both colors, not a grey box; metafiles and the 1-bit TIFF have neither.
-                let colorless = ["tif_g4", "emf", "wmf", "emz", "wmz", "vml_emf", "vml_emz", "ole_object_emf_preview"];
-                if kind != "linked_only" && !colorless.contains(&kind.as_str()) {
+                if reasons != expected {
+                    failures.push(format!("{kind} on page {page} skipped {reasons:?}"));
+                }
+                // A picture must show both its colors, not a grey box or nothing.
+                if !["linked_only", "tif_g4", "wmf", "wmz"].contains(&kind.as_str()) {
                     let image = image::load_from_memory(&drawn.bytes).unwrap().into_rgb8();
                     let red = image.pixels().filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
                     let blue = image.pixels().filter(|p| p[2] > 200 && p[0] < 60 && p[1] < 60).count();
-                    assert!(red > 1000 && blue > 1000, "{kind} on page {page} drew red {red}, blue {blue}");
+                    if red < 1000 || blue < 1000 {
+                        failures.push(format!("{kind} on page {page} drew red {red}, blue {blue}"));
+                    }
                 }
                 kinds.push(kind);
             }
+            assert!(failures.is_empty(), "{failures:#?}");
             assert_eq!(kinds.len(), 32, "{kinds:?}");
+        });
+    }
+
+    // emf-text.docx: made for this test; its one picture is WordWithAttachments.docx's image2.emf, an icon caption
+    // drawn only with text records (EMR_EXTTEXTOUTW in Times New Roman) in a document whose own text loads no serif face.
+    #[test]
+    fn a_text_only_emf_paints_its_text() {
+        on_engine_stack(|| {
+            let doc = open("docx/emf-text.docx");
+            let drawn = doc.draw(0, 1.0).unwrap().unwrap();
+            assert_eq!(drawn.skipped_images, 0, "{:?}", drawn.skipped_pictures);
+            let image = image::load_from_memory(&drawn.bytes).unwrap().into_rgb8();
+            let ink = image.pixels().filter(|p| p.0.iter().any(|&channel| channel < 128)).count();
+            assert!(ink > 200, "the caption painted {ink} dark pixels");
         });
     }
 }
