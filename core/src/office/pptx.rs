@@ -85,6 +85,11 @@ impl Pages for Slides {
         Some(self.0.slides().len() as u32)
     }
 
+    fn page_width(&self) -> Option<f32> {
+        // The slide size is in EMU; 9525 EMU make a pixel at 96 dpi.
+        Some(self.0.model().width_emu as f32 / 9525.0).filter(|width| *width > 0.0)
+    }
+
     fn render(&self, index: u32, scale: f32) -> Result<Option<Vec<u8>>, CoreError> {
         let i = index as usize;
         if i >= self.0.slides().len() {
@@ -131,6 +136,17 @@ mod tests {
         assert_eq!(doc.page_text(1).unwrap(), None);
         // The notes page carries a footer and header but an empty notes body.
         assert_eq!(doc.notes(0).unwrap(), None);
+    }
+
+    /// The viewer picks its first scale from `page_width`; a wrong width draws the first slide too big or blurry.
+    #[test]
+    fn page_width_is_the_drawn_width_at_scale_one() {
+        let doc = OfficeDoc::open(fixture("KEY02.pptx"), OfficeFamily::Presentation).unwrap();
+        // KEY02's slide width is not a whole number of pixels; the drawing rounds its size up.
+        let width = doc.page_width().unwrap();
+        assert!((width - 1280.0).abs() < 1.0, "{width}");
+        let png = doc.render_page(0, 0.75).unwrap().unwrap();
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), (width * 0.75).ceil() as u32);
     }
 
     // basic_test_ppt_file.ppt: Apache POI test-data (Apache-2.0), PowerPoint 97-2003.

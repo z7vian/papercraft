@@ -6,6 +6,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import android.system.Os
+import android.system.OsConstants
 import androidx.activity.result.contract.ActivityResultContract
 import java.io.File
 import java.io.FileNotFoundException
@@ -147,12 +149,16 @@ class SaveService(private val context: Context) {
 
     /** Writes and verifies; returns the stamp after writing. */
     private fun write(uri: Uri, bytes: ByteArray): FileStamp {
-        try {
+        // The written file's own size. The provider's size and last-modified columns can lag behind a write
+        // (MediaStore updates them after its rescan), which reported every save as incomplete.
+        val fdSize = try {
             open(uri).use { out ->
                 out.write(bytes)
-                // Some providers ignore "t" and leave the old tail; pipes (cloud providers) can't be truncated or synced, the size check below covers them.
+                // Some providers ignore "t" and leave the old tail; pipes (cloud providers) can't be truncated, sized or synced.
                 runCatching { out.channel.truncate(bytes.size.toLong()) }
                 runCatching { out.fd.sync() }
+                // A pipe's fstat says 0 bytes, so only a regular file's size counts.
+                runCatching { Os.fstat(out.fd).takeIf { OsConstants.S_ISREG(it.st_mode) }?.st_size }.getOrNull() ?: -1L
             }
         } catch (e: FileNotFoundException) {
             throw SaveException.Missing(e)
@@ -162,10 +168,10 @@ class SaveService(private val context: Context) {
             throw SaveException.WriteFailed(e)
         }
         val after = current(uri)
-        // Limit: when the provider reports no size and hands out a pipe, the write can't be verified; lift it by reading the file back (a download on cloud providers).
-        val size = after.size.takeIf { it >= 0 }
-            ?: runCatching { context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } }.getOrNull() ?: -1
+        // Limit: a pipe from a provider that reports no size can't be verified; lift it by reading the file back (a download on cloud providers).
+        val size = fdSize.takeIf { it >= 0 } ?: after.size
         if (size >= 0 && size != bytes.size.toLong()) throw SaveException.Incomplete(bytes.size.toLong(), size)
+        // A lagging last-modified makes the next save compare contents (stillOurs) instead of failing.
         return after.copy(size = if (size >= 0) size else after.size)
     }
 

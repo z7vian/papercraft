@@ -1,9 +1,11 @@
 //! Word documents. The file is laid out once when it opens; every page is then drawn from that
-//! retained layout, so drawing page N costs one page, not the whole document.
+//! retained layout, and the engine keeps the display list it converts that layout to, building only the
+//! pages asked for, so drawing or reading page N costs one page, not the whole document.
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{Cursor, Read};
 
 use betteroffice_docx::fonts::{FontLoading, FontManager, FontSource, LastResortOffice, embedded_font_definitions};
 use docx_edit::EngineSession;
@@ -22,6 +24,10 @@ use crate::CoreError;
 /// Space between pages in the layout's page coordinates, as the engine's own renderer asks for.
 const PAGE_GAP: f64 = 24.0;
 
+/// Pages the engine's display list keeps built between calls; past this the page used longest ago is released,
+/// so a long document holds a few pages' primitives, not every page's.
+const BUILT_PAGES: usize = 6;
+
 pub(crate) struct Words {
     engine: EngineSession,
     pages: u32,
@@ -30,15 +36,17 @@ pub(crate) struct Words {
     fonts: RefCell<Fonts>,
     /// Glyph outlines and decoded pictures, kept so later pages reuse what earlier ones extracted.
     caches: RefCell<(GlyphCache, ImageCache)>,
+    /// Pages built in the engine's display list, the one used longest ago first.
+    built: RefCell<VecDeque<usize>>,
     /// The blocks each page places, read from the retained layout the first time page text needs them.
     blocks: OnceCell<Vec<PageBlocks>>,
-    /// How many blocks of a page the display-list conversion could not read, by page, once a page was read.
+    /// How many blocks of a page the display-list conversion could not read, by page, once a page was counted.
     skipped: RefCell<HashMap<usize, u32>>,
 }
 
 impl Words {
     pub(super) fn open(bytes: &[u8]) -> Result<Self, CoreError> {
-        let bytes = resolve_picture_alternates(bytes)?;
+        let bytes = drawable_package(bytes)?;
         let (envelope, parts) = docx_parse::parse_docx_s9_wire_parts_with_limits(
             &bytes,
             docx_parse::S9ParseOptions { source_ordinals: true, ..Default::default() },
@@ -64,30 +72,77 @@ impl Words {
         docx_layout::with_measure_font_store(&mut fonts.store, || engine.layout_document_with_regions_retained(&request))
             .map_err(|e| bad("document", e))?;
         let pages = u32::try_from(engine.stats().retained_pages).map_err(|e| bad("document", e))?;
-        Ok(Self {
+        let words = Self {
             engine,
             pages,
             layout_chains,
             fonts: RefCell::new(fonts),
             caches: RefCell::new((GlyphCache::default(), ImageCache::default())),
+            built: RefCell::new(VecDeque::new()),
             blocks: OnceCell::new(),
             skipped: RefCell::new(HashMap::new()),
-        })
+        };
+        words.build_display()?;
+        Ok(words)
     }
 
-    /// The retained layout's display list with only `page` built.
-    fn page_list(&self, page: usize) -> Result<DisplayList, CoreError> {
+    /// Converts the retained layout to the engine's display list, building only the pages already built (none at
+    /// open); [`Self::build_page`] builds the rest one at a time. After an edit the engine rebuilds the built pages
+    /// the edit changed.
+    fn build_display(&self) -> Result<(), CoreError> {
+        let headers_footers: Value = match self.engine.retained_headers_footers_json().map_err(|e| bad("document", e))? {
+            Some(json) => serde_json::from_str(&json).map_err(|e| bad("document", e))?,
+            None => Value::Null,
+        };
+        let extras = json!({ "headersFooters": headers_footers, "fontChains": self.layout_chains }).to_string();
+        let engine = &self.engine;
+        engine.set_display_window(Some(0..0));
         let mut fonts = self.fonts.borrow_mut();
-        // Content the display-list conversion can't read is left off the page; `Pages::skipped_on_page` counts it.
-        let (list, _unreadable) = docx_layout::with_measure_font_store(&mut fonts.store, || {
-            self.engine.retained_page_display_list(&self.layout_chains, page)
+        docx_layout::with_measure_font_store(&mut fonts.store, || {
+            engine.build_display_list_frame(&extras, engine.stats().frame_epoch)
         })
         .map_err(|e| bad("document", e))?;
-        Ok(list)
+        Ok(())
+    }
+
+    /// Builds `page` in the engine's display list unless it is built, releasing the page used longest ago past
+    /// [`BUILT_PAGES`].
+    fn build_page(&self, page: usize) -> Result<(), CoreError> {
+        let engine = &self.engine;
+        let mut built = self.built.borrow_mut();
+        built.retain(|&other| other != page);
+        built.push_back(page);
+        let unbuilt = engine.with_display_list(|list| list.pages.get(page).is_some_and(|shown| shown.unbuilt));
+        if unbuilt != Some(false) {
+            let mut fonts = self.fonts.borrow_mut();
+            docx_layout::with_measure_font_store(&mut fonts.store, || {
+                engine.build_display_pages_frame(&[page], engine.stats().frame_epoch)
+            })
+            .map_err(|e| bad("document", e))?;
+        }
+        while built.len() > BUILT_PAGES {
+            let Some(old) = built.pop_front() else { break };
+            if old < self.pages as usize {
+                // Releasing only frees memory: an empty reply (the engine kept the page) or a refusal leaves the page
+                // built, which costs nothing but its primitives.
+                let _ = engine.release_display_pages_frame(&[old], engine.stats().frame_epoch);
+            }
+        }
+        Ok(())
+    }
+
+    /// `read` over the engine's display list with `page` built.
+    fn with_page<T>(&self, page: usize, read: impl FnOnce(&DisplayList) -> Result<T, CoreError>) -> Result<T, CoreError> {
+        self.build_page(page)?;
+        self.engine.with_display_list(read).unwrap_or_else(|| Err(bad("document", "its pages were not converted")))
     }
 
     /// The retained layout's display list with only `page` built and its text left unshaped, since reading text
-    /// needs no glyphs; with how many of the page's blocks the conversion could not read.
+    /// needs no glyphs; with how many of the page's blocks the conversion could not read, kept for
+    /// `Pages::skipped_on_page`. Page text reads this list rather than drawing's, whose builds shape every run.
+    // Limit: the engine converts the whole layout for this list on every call, so reading every page's text costs
+    // the document once per page; an engine entry point building unshaped pages from its retained conversion (or
+    // reporting the unreadable blocks of the drawing list) lifts it.
     fn text_list(&self, page: usize) -> Result<(DisplayList, u32), CoreError> {
         let (list, unreadable) =
             self.engine.retained_page_display_list(&BTreeMap::new(), page).map_err(|e| bad("document", e))?;
@@ -96,12 +151,16 @@ impl Words {
         Ok((list, skipped))
     }
 
+    /// The retained region layout as JSON: `{"layout":{"pages":[…]},"headersFooters":…}`.
+    fn retained_layout(&self) -> Result<Value, CoreError> {
+        let layout = self.engine.retained_layout_json().map_err(|e| bad("document", e))?;
+        serde_json::from_str(&layout).map_err(|e| bad("document", e))
+    }
+
     /// The blocks each page of the retained layout places.
     fn page_blocks(&self) -> Result<&[PageBlocks], CoreError> {
         if self.blocks.get().is_none() {
-            let layout = self.engine.retained_layout_json().map_err(|e| bad("document", e))?;
-            let blocks = page_blocks(&layout).map_err(|e| bad("document", e))?;
-            let _ = self.blocks.set(blocks);
+            let _ = self.blocks.set(page_blocks(&self.retained_layout()?));
         }
         Ok(self.blocks.get().map_or(&[], Vec::as_slice))
     }
@@ -114,24 +173,28 @@ impl Words {
         Ok(paragraphs.filter_map(|paragraph| paragraph["text"].as_str()).collect::<Vec<_>>().join("\n"))
     }
 
+    // Limit: a picture only linked to a file outside the document (`r:link` with no embedded copy) draws as the
+    // engine's grey box, since the document holds no bytes for it; reading linked files the user grants access to
+    // and supplying them through `ImageMap` lifts it.
     /// Page `index` drawn at `scale`, with what it could not draw; `None` past the last page.
     fn draw(&self, index: u32, scale: f32) -> Result<Option<RenderedPage>, CoreError> {
         if index >= self.pages {
             return Ok(None);
         }
         let page = index as usize;
-        let list = self.page_list(page)?;
-        let mut fonts = self.fonts.borrow_mut();
-        // Runs layout could not shape are painted from their CSS font, so their faces load now.
-        fonts.resolve(&display_requirements(&list, page))?;
-        let mut caches = self.caches.borrow_mut();
-        let (glyphs, images) = &mut *caches;
-        // Pictures reach the display list as `data:` URLs, so no relationship needs bytes supplied here.
-        let supplied = ImageMap::new();
-        let resources = RenderResources::new(&fonts.store, &fonts.chains, &supplied);
-        docx_raster::render_page_cached_scaled(&list, page, &resources, glyphs, images, scale)
-            .map(Some)
-            .map_err(|e| bad("document", e))
+        self.with_page(page, |list| {
+            let mut fonts = self.fonts.borrow_mut();
+            // Runs layout could not shape are painted from their CSS font, so their faces load now.
+            fonts.resolve(&display_requirements(list, page))?;
+            let mut caches = self.caches.borrow_mut();
+            let (glyphs, images) = &mut *caches;
+            // Pictures reach the display list as `data:` URLs, so no relationship needs bytes supplied here.
+            let supplied = ImageMap::new();
+            let resources = RenderResources::new(&fonts.store, &fonts.chains, &supplied);
+            docx_raster::render_page_cached_scaled(list, page, &resources, glyphs, images, scale)
+                .map(Some)
+                .map_err(|e| bad("document", e))
+        })
     }
 }
 
@@ -189,10 +252,9 @@ struct PageBlocks {
 }
 
 /// The blocks each page of a retained layout (`{"layout":{"pages":[{"fragments":[…]}]}}`) places.
-fn page_blocks(layout: &str) -> Result<Vec<PageBlocks>, serde_json::Error> {
-    let reply: Value = serde_json::from_str(layout)?;
+fn page_blocks(reply: &Value) -> Vec<PageBlocks> {
     let pages = reply["layout"]["pages"].as_array().into_iter().flatten();
-    Ok(pages
+    pages
         .map(|page| {
             let mut blocks = PageBlocks::default();
             for fragment in page["fragments"].as_array().into_iter().flatten() {
@@ -208,7 +270,7 @@ fn page_blocks(layout: &str) -> Result<Vec<PageBlocks>, serde_json::Error> {
             }
             blocks
         })
-        .collect())
+        .collect()
 }
 
 /// A numeric block id as the display list keys it: an integral number reads as an integer.
@@ -598,30 +660,90 @@ impl Fonts {
 /// Markup Compatibility (`mc:`) namespace.
 const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
-/// The package with every `mc:AlternateContent` inside a picture (`pic:pic`) replaced by its `mc:Fallback`, or by
-/// its first `mc:Choice` when it has none. The engine resolves alternate content around drawings but reads a
-/// picture's fill only as the picture's own child, so a fill wrapped in alternate content (Word 2008 for Mac wraps a
-/// PDF choice and a PNG fallback that way) parsed as a picture without bytes and drew as a grey box.
-fn resolve_picture_alternates(bytes: &[u8]) -> Result<Cow<'_, [u8]>, CoreError> {
+/// The package as the engine can draw it: alternate content inside pictures resolved
+/// ([`resolve_alternates_in_pictures`]) and pictures in encodings the engine can't decode re-encoded
+/// ([`drawable_picture`]). The bytes as they are when nothing needs either.
+fn drawable_package(bytes: &[u8]) -> Result<Cow<'_, [u8]>, CoreError> {
     let story = |path: &str| path.starts_with("word/") && path.ends_with(".xml");
-    let stories = ooxml_opc::unzip_parts_where(bytes, u64::MAX, story).map_err(|e| bad("document", e))?;
-    let mut resolved: HashMap<String, Vec<u8>> = stories
+    let wanted = |path: &str| story(path) || may_need_redrawing(path);
+    let read = ooxml_opc::unzip_parts_where(bytes, u64::MAX, wanted).map_err(|e| bad("document", e))?;
+    let mut replaced: HashMap<String, Vec<u8>> = read
         .into_iter()
-        .filter_map(|(path, xml)| {
-            let xml = std::str::from_utf8(&xml).ok()?;
-            Some((path, resolve_alternates_in_pictures(xml)?.into_bytes()))
+        .filter_map(|(path, data)| {
+            let drawable = if story(&path) {
+                resolve_alternates_in_pictures(std::str::from_utf8(&data).ok()?)?.into_bytes()
+            } else {
+                drawable_picture(&data)?
+            };
+            Some((path, drawable))
         })
         .collect();
-    if resolved.is_empty() {
+    if replaced.is_empty() {
         return Ok(Cow::Borrowed(bytes));
     }
     let mut parts = ooxml_opc::unzip_parts(bytes).map_err(|e| bad("document", e))?;
     for (path, data) in &mut parts {
-        if let Some(xml) = resolved.remove(path.as_str()) {
-            *data = xml;
+        if let Some(drawable) = replaced.remove(path.as_str()) {
+            *data = drawable;
         }
     }
     ooxml_opc::rezip_parts(&parts).map(Cow::Owned).map_err(|e| bad("document", e))
+}
+
+/// Whether the part at `path` is a picture [`drawable_picture`] may re-encode: a gzipped metafile or a TIFF.
+fn may_need_redrawing(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.starts_with("word/") && [".emz", ".wmz", ".tif", ".tiff"].iter().any(|extension| path.ends_with(extension))
+}
+
+/// Largest picture [`drawable_picture`] writes; the engine refuses bigger pictures anyway.
+const MAX_PICTURE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// TIFF compressions the engine decodes: none, CCITT, LZW, deflate and PackBits.
+const ENGINE_TIFF_COMPRESSIONS: [u16; 8] = [1, 2, 3, 4, 5, 8, 32773, 32946];
+
+/// A picture's bytes in a form the engine draws, or `None` when it draws them as they are or they don't decode.
+/// The engine sniffs a picture's format from its bytes, so the part keeps its name. A gzipped metafile (.emz, .wmz)
+/// is unzipped, and a TIFF in a compression the engine refuses (JPEG, which scanners write) becomes a PNG.
+fn drawable_picture(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut metafile = Vec::new();
+        flate2::read::GzDecoder::new(bytes).take(MAX_PICTURE_BYTES + 1).read_to_end(&mut metafile).ok()?;
+        return (metafile.len() as u64 <= MAX_PICTURE_BYTES).then_some(metafile);
+    }
+    if tiff_compression(bytes).is_none_or(|compression| ENGINE_TIFF_COMPRESSIONS.contains(&compression)) {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_PICTURE_BYTES);
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Tiff);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let mut png = Vec::new();
+    decoded.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    Some(png)
+}
+
+/// The compression of a TIFF's first image (1, none, when it names none); `None` when `bytes` is no TIFF.
+fn tiff_compression(bytes: &[u8]) -> Option<u16> {
+    let little = match bytes.get(..4)? {
+        b"II\x2a\x00" => true,
+        b"MM\x00\x2a" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| {
+        let pair = [*bytes.get(at)?, *bytes.get(at + 1)?];
+        Some(if little { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) })
+    };
+    let quad = bytes.get(4..8)?.try_into().ok()?;
+    let directory = usize::try_from(if little { u32::from_le_bytes(quad) } else { u32::from_be_bytes(quad) }).ok()?;
+    for entry in 0..usize::from(u16_at(directory)?) {
+        let at = directory + 2 + entry * 12;
+        if u16_at(at)? == 259 {
+            return u16_at(at + 8);
+        }
+    }
+    Some(1)
 }
 
 /// `xml` with its pictures' alternate content resolved, or `None` when it has none.
@@ -679,7 +801,7 @@ fn find_start_tag(xml: &str, from: usize, name: &str) -> Option<usize> {
     let mut at = from;
     while let Some(found) = xml[at..].find(name) {
         let start = at + found;
-        let tag = start.checked_sub(1).filter(|&open| xml.as_bytes()[open] == b'<');
+        let tag = start.checked_sub(1).filter(|&open| xml.as_bytes().get(open) == Some(&b'<'));
         let after = xml.as_bytes().get(start + name.len());
         if let Some(open) = tag
             && matches!(after, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))
@@ -702,7 +824,7 @@ fn element_end(xml: &str, start: usize, name: &str) -> Option<usize> {
             Some(open) => {
                 let tag_end = open + xml[open..].find('>')?;
                 at = tag_end + 1;
-                if xml.as_bytes()[tag_end - 1] == b'/' {
+                if xml[..tag_end].ends_with('/') {
                     if depth == 0 {
                         return Some(at);
                     }
@@ -740,10 +862,10 @@ fn chosen_branch<'a>(alternate: &'a str, prefix: &str) -> Option<&'a str> {
         let start = find_start_tag(alternate, 1, &name)?;
         let end = element_end(alternate, start, &name)?;
         let tag_end = start + alternate[start..].find('>')?;
-        if alternate.as_bytes()[tag_end - 1] == b'/' {
+        if alternate[..tag_end].ends_with('/') {
             return Some("");
         }
-        Some(&alternate[tag_end + 1..end - name.len() - "</>".len()])
+        alternate.get(tag_end + 1..end.checked_sub(name.len() + "</>".len())?)
     })
 }
 
@@ -794,7 +916,9 @@ impl Words {
         // The page text caches describe the old layout.
         self.blocks = OnceCell::new();
         self.skipped.get_mut().clear();
-        Ok(())
+        let pages = self.pages as usize;
+        self.built.get_mut().retain(|&page| page < pages);
+        self.build_display()
     }
 }
 
@@ -849,9 +973,11 @@ mod tests {
             let drawn = doc.engine.stats();
             assert_eq!(drawn.pagination_calls, laid_out.pagination_calls, "drawing pages laid the document out again");
             assert_eq!(drawn.layout_epoch, laid_out.layout_epoch, "drawing pages laid the document out again");
+            // The display list is converted once; drawing a page builds that page alone.
+            assert_eq!(drawn.display_builds, laid_out.display_builds, "drawing pages converted the whole layout again");
 
             // Page 2 carries the header logo: a PDF choice with a PNG fallback inside the picture.
-            let header = serde_json::to_string(&doc.page_list(1).unwrap().pages[1].header).unwrap();
+            let header = doc.with_page(1, |list| Ok(serde_json::to_string(&list.pages[1].header).unwrap())).unwrap();
             assert!(header.contains("data:image/png"), "the header picture has no PNG source");
             let second = doc.draw(1, 1.0).unwrap().unwrap();
             assert_eq!(second.skipped_images, 0, "{:?}", second.skipped_pictures);
@@ -1057,5 +1183,121 @@ mod tests {
             piece("  ", "c", 0.0, 10.0, 70.0),
         ];
         assert_eq!(paragraph_texts(pieces), ["Left\tMiddleRight wrapped", "Next line"]);
+    }
+
+    /// A .docx of `paragraphs` body paragraphs of plain text, one style, no parts beyond the main document.
+    fn long_docx(paragraphs: usize) -> Vec<u8> {
+        use std::io::Write;
+        let mut body = String::new();
+        for index in 0..paragraphs {
+            body.push_str(&format!(
+                "<w:p><w:r><w:t>Paragraph {index}. The quick brown fox jumps over the lazy dog while the long document \
+                 keeps on going, line after line, so that it fills many pages.</w:t></w:r></w:p>"
+            ));
+        }
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#
+        );
+        let parts = [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.to_owned(),
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#.to_owned(),
+            ),
+            ("word/document.xml", document),
+        ];
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, xml) in parts {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// Timings of opening a long document and drawing its pages, against the per-call conversion of the whole
+    /// layout that drawing used before the engine kept its display list. Run with
+    /// `cargo test --release --lib long_document_timings -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn long_document_timings() {
+        on_engine_stack(|| {
+            let bytes = long_docx(3000);
+            let time = |what: &str, run: &mut dyn FnMut()| {
+                let start = std::time::Instant::now();
+                run();
+                eprintln!("{what}: {:?}", start.elapsed());
+            };
+            let mut doc = None;
+            time("open", &mut || doc = Some(Words::open(&bytes).unwrap()));
+            let doc = doc.unwrap();
+            let last = doc.page_count().unwrap() - 1;
+            eprintln!("pages: {}", last + 1);
+            // The page drawn from a display list converted anew for the call, as before.
+            let convert_and_draw = |page: usize| {
+                let mut fonts = doc.fonts.borrow_mut();
+                let (list, _) = docx_layout::with_measure_font_store(&mut fonts.store, || {
+                    doc.engine.retained_page_display_list(&doc.layout_chains, page)
+                })
+                .unwrap();
+                fonts.resolve(&display_requirements(&list, page)).unwrap();
+                let mut caches = doc.caches.borrow_mut();
+                let (glyphs, images) = &mut *caches;
+                let supplied = ImageMap::new();
+                let resources = RenderResources::new(&fonts.store, &fonts.chains, &supplied);
+                docx_raster::render_page_cached_scaled(&list, page, &resources, glyphs, images, 1.0).unwrap();
+            };
+            let last_page = last as usize;
+            time("before: render page 1", &mut || convert_and_draw(0));
+            time("before: render last page", &mut || convert_and_draw(last_page));
+            time("before: render page 1 again", &mut || convert_and_draw(0));
+            time("after: render page 1", &mut || assert!(doc.render(0, 1.0).unwrap().is_some()));
+            time("after: render page 2", &mut || assert!(doc.render(1, 1.0).unwrap().is_some()));
+            time("after: render last page", &mut || assert!(doc.render(last, 1.0).unwrap().is_some()));
+            time("after: render page 1 again", &mut || assert!(doc.render(0, 1.0).unwrap().is_some()));
+            time("after: text of last page", &mut || assert!(doc.page_text(last).unwrap().is_some()));
+            time("after: text of page 2", &mut || assert!(doc.page_text(1).unwrap().is_some()));
+            time("after: text of every page", &mut || {
+                for page in 0..=last {
+                    assert!(doc.page_text(page).unwrap().is_some());
+                }
+            });
+            time("before: text conversion of every page", &mut || {
+                for page in 0..=last_page {
+                    doc.engine.retained_page_display_list(&BTreeMap::new(), page).unwrap();
+                }
+            });
+        });
+    }
+
+    // picture-kinds.docx: made for this test; one picture a page, each page opening with `kind:<name>`. The raster
+    // pictures are a red half and a blue half; the metafiles are WordWithAttachments.docx's EMF and WMF icons.
+    #[test]
+    fn every_picture_kind_draws_but_a_link_to_a_missing_file() {
+        on_engine_stack(|| {
+            let doc = open("docx/picture-kinds.docx");
+            let mut kinds = Vec::new();
+            for page in 0..doc.page_count().unwrap() {
+                let text = doc.page_text(page).unwrap().unwrap();
+                let kind = text.lines().find_map(|line| line.strip_prefix("kind:")).unwrap().to_owned();
+                let drawn = doc.draw(page, 1.0).unwrap().unwrap();
+                let reasons: Vec<_> = drawn.skipped_pictures.iter().map(|skipped| skipped.reason.as_str()).collect();
+                // Limit: a link to a file outside the document has no bytes to draw (see `Words::draw`).
+                let expected: &[&str] = if kind == "linked_only" { &["missing"] } else { &[] };
+                assert_eq!(reasons, expected, "{kind} on page {page}");
+                // Two-colored rasters must show both colors, not a grey box; metafiles and the 1-bit TIFF have neither.
+                let colorless = ["tif_g4", "emf", "wmf", "emz", "wmz", "vml_emf", "vml_emz", "ole_object_emf_preview"];
+                if kind != "linked_only" && !colorless.contains(&kind.as_str()) {
+                    let image = image::load_from_memory(&drawn.bytes).unwrap().into_rgb8();
+                    let red = image.pixels().filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
+                    let blue = image.pixels().filter(|p| p[2] > 200 && p[0] < 60 && p[1] < 60).count();
+                    assert!(red > 1000 && blue > 1000, "{kind} on page {page} drew red {red}, blue {blue}");
+                }
+                kinds.push(kind);
+            }
+            assert_eq!(kinds.len(), 32, "{kinds:?}");
+        });
     }
 }

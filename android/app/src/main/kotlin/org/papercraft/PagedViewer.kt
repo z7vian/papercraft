@@ -155,6 +155,7 @@ fun PagedViewer(
         }
 
         val screenPx = with(density) { screenWidth.roundToPx() }
+        val listTop = with(density) { (padding.calculateTopPadding() + 12.dp).toPx() }
         // Pending scroll of the zoom steps since the last layout. Scrolling before the wider content is laid out
         // clamps to the old width, which pinned the left edge instead of the point under the fingers.
         var anchor by remember { mutableStateOf<ZoomAnchor?>(null) }
@@ -180,7 +181,8 @@ fun PagedViewer(
             val dy = pending?.dy ?: 0f
             anchor = ZoomAnchor(
                 x = ((x + centroid.x) * f - centroid.x).coerceAtLeast(0f),
-                dy = dy + (list.firstVisibleItemScrollOffset + dy + centroid.y) * (f - 1),
+                // The first visible page's top sits at listTop - offset on screen, so the finger is this far into it.
+                dy = dy + (list.firstVisibleItemScrollOffset + dy + centroid.y - listTop) * (f - 1),
                 width = with(density) { (screenWidth * new).roundToPx() },
             )
         }

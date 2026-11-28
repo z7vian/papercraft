@@ -531,22 +531,25 @@ impl Editor {
                 self.view.words = None;
             }
         }
-        if self.view.words.is_none() {
-            let saved;
-            let bytes: &[u8] = if self.state == 0 {
-                &self.origin
-            } else {
-                saved = self.save()?;
-                &saved
-            };
-            let words = Words::open_retained(bytes)?;
-            #[cfg(test)]
-            {
-                self.view.opens += 1;
+        let words = match self.view.words.take() {
+            Some(words) => words,
+            None => {
+                let saved;
+                let bytes: &[u8] = if self.state == 0 {
+                    &self.origin
+                } else {
+                    saved = self.save()?;
+                    &saved
+                };
+                let words = Words::open_retained(bytes)?;
+                #[cfg(test)]
+                {
+                    self.view.opens += 1;
+                }
+                words
             }
-            self.view.words = Some(words);
-        }
-        Ok(self.view.words.as_ref().expect("the layout was opened above"))
+        };
+        Ok(self.view.words.insert(words))
     }
 
     fn save(&self) -> Result<Vec<u8>, CoreError> {
@@ -694,7 +697,7 @@ fn mirror_into(
             if start.paragraph != end.paragraph || text.chars().any(|c| c.is_control() || c == '\u{fffc}') {
                 return None;
             }
-            let slot = &slots[start.paragraph as usize];
+            let slot = slots.get(start.paragraph as usize)?;
             let (from, to) = (slot.start + start.offset, slot.start + end.offset);
             let story = slot.story.as_str();
             match (from == to, text.is_empty()) {
@@ -718,7 +721,7 @@ fn mirror_into(
         Mirror::Format { range, touched } => {
             let (start, end) = ordered(*range);
             for index in start.paragraph..=end.paragraph {
-                let slot = &slots[index as usize];
+                let slot = slots.get(index as usize)?;
                 let paragraph = nth_paragraph(after, index)?;
                 let from = if index == start.paragraph { start.offset } else { 0 };
                 let to = if index == end.paragraph { end.offset } else { u32::MAX };
@@ -746,7 +749,7 @@ fn mirror_into(
         Mirror::Align { index } => {
             let alignment = nth_paragraph(after, *index)?.formatting.as_ref()?.alignment.clone()?;
             let delta = ParaAttrDelta { alignment: Change::Set(alignment), ..Default::default() };
-            let key = slots[*index as usize].key.clone();
+            let key = slots.get(*index as usize)?.key.clone();
             doc.set_paragraph_attrs(&ctx, &ParaSelector::One(key), &delta).ok().map(drop)
         }
         Mirror::Reopen => None,

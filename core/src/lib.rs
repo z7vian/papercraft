@@ -12,6 +12,12 @@ mod table;
 mod text;
 mod tiff;
 
+// The open-timing harness (`examples/open_timing.rs`) opens files the way the app does.
+#[doc(hidden)]
+pub use office::{OfficeDoc, OfficeFamily, convert::to_ooxml};
+#[doc(hidden)]
+pub use sheet::SheetDoc;
+
 /// Any file we can't read. Kotlin sees this as `CoreException.BadFile`, `.PasswordRequired` or `.WrongPassword`.
 #[derive(Debug, uniffi::Error)]
 #[uniffi(flat_error)]

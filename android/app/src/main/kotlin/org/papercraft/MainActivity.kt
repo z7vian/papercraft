@@ -42,6 +42,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Loads the native core (JNA + libpapercraft_core.so) now, off the main thread, instead of on the first file open.
+        if (savedInstanceState == null) kotlin.concurrent.thread(isDaemon = true, name = "core-warmup") { runCatching { decodeText(ByteArray(0)) } }
         // A file handed to us by another app ("Open with"); only on first launch, not after recreation.
         val launchUri = intent?.data.takeIf { savedInstanceState == null }
         val settings = Settings(this)

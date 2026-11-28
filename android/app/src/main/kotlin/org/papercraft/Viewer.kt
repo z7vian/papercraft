@@ -3,7 +3,9 @@ package org.papercraft
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.net.Uri
+import android.util.Log
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
@@ -241,12 +243,34 @@ private fun <T : Any> Loaded(
 ) {
     val context = LocalContext.current
     val result by produceState<Result<T>?>(null, file.uri, key) {
+        val log = OpenLog.of(context, file)
         val loaded = withContext(NonCancellable + Dispatchers.IO) { runCatching { context.load() } }
+        log?.step(if (loaded.isSuccess) "loaded, spinner goes" else "failed to load")
         value = loaded
         awaitDispose { loaded.getOrNull()?.let(release) }
     }
     val r = result ?: return Spinner()
     content(r.getOrElse { e -> return if (e is PasswordProtectedException && locked != null) locked(e) else CantOpen(file, friendlyError(e)) })
+}
+
+/**
+ * Debug builds time each step of opening a file under logcat tag `PcOpen` (`adb logcat -s PcOpen`): the step's own time
+ * and the time since the open started. Release builds log nothing.
+ */
+internal class OpenLog private constructor(private val label: String) {
+    private val start = System.nanoTime()
+    private var last = start
+
+    @Synchronized fun step(what: String) {
+        val now = System.nanoTime()
+        Log.d("PcOpen", "$label $what: ${(now - last) / 1_000_000} ms, ${(now - start) / 1_000_000} ms since open")
+        last = now
+    }
+
+    companion object {
+        fun of(context: Context, file: DocFile): OpenLog? =
+            if (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) OpenLog(".${file.ext}") else null
+    }
 }
 
 internal fun friendlyError(t: Throwable): String = when (t) {
